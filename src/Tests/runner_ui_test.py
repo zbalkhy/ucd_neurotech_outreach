@@ -8,6 +8,7 @@ import pytest
 
 from Models.userModel import UserModel
 from Stream.dataStream import DataStream, StreamType
+from Stream.gameControlStream import ALPHA_WINDOW
 from View.runnerView import RunnerView
 from ViewModel.runnerViewModel import RunnerViewModel
 
@@ -31,9 +32,9 @@ def window():
     errors = []
     root.report_callback_exception = lambda *error: errors.append(error)
     user = UserModel()
-    source = HoldingStream("EEG", StreamType.SOFTWARE, 250)
-    signal = np.sin(2 * np.pi * 10 * np.arange(100) / 250)
-    source.data.extend(np.column_stack([np.zeros(100), signal]))
+    source = HoldingStream("EEG", StreamType.SOFTWARE, ALPHA_WINDOW)
+    signal = np.sin(2 * np.pi * 10 * np.arange(ALPHA_WINDOW) / 250)
+    source.data.extend(np.column_stack([np.zeros(ALPHA_WINDOW), signal]))
     source.start()
     user.add_stream(source)
     control = HoldingStream("Classifier", StreamType.CONTROL, 1)
@@ -89,12 +90,15 @@ def test_setup_refresh_keyboard_focus_and_repeated_runs(window):
     assert view.closed and not view._callbacks
 
 
-def test_alpha_editing_restart_input_loss_and_source_removal(window):
+def test_alpha_editing_restart_input_loss_and_source_removal(window, calibrate_runner):
     root, user, source, control, vm, view = window
     choose(view, "alpha")
     assert view.channel_combo['values'] == ('Channel 1', 'Channel 2')
     view.channel_combo.current(1)
     view._change_channel()
+    assert view.start_button.instate(["disabled"])
+    calibrate_runner(vm)
+    view._refresh_setup()
     view.start_button.invoke()
     pump(root)
     assert vm.channel_index == 1
@@ -121,6 +125,7 @@ def test_alpha_editing_restart_input_loss_and_source_removal(window):
     source.start()
     pump(root)
     assert not vm.game.paused
+    assert vm.calibrated_threshold is None
     user.remove_stream_by_name(source.stream_name)
     pump(root)
     assert vm.game.paused
@@ -161,3 +166,63 @@ def test_application_launch_is_singleton_and_shutdown_closes_runner(window):
     assert not game.thread.is_alive()
     assert not source.is_alive() and not control.is_alive()
     assert saved == [user]
+
+
+def test_calibration_buttons_countdown_and_selection_lock(window, calibration_clock):
+    root, user, source, control, vm, view = window
+    view.mode.set("alpha")
+    view._change_mode()
+    assert view.start_button.instate(["disabled"])
+    assert view.calibrate_button.instate(["disabled"])
+    view.source_combo.current(0)
+    view._change_source()
+    assert view.start_button.instate(["disabled"])
+    assert not view.calibrate_button.instate(["disabled"])
+    source.stop()
+    view._refresh_setup()
+    assert view.calibrate_button.instate(["disabled"])
+    source.start()
+    view._refresh_setup()
+    view.calibrate_button.invoke()
+    assert vm.calibrating
+    assert view.source_combo.instate(["disabled"])
+    assert view.channel_combo.instate(["disabled"])
+    assert all(button.instate(["disabled"]) for button in view.mode_buttons)
+    assert view.calibrate_button.instate(["disabled"])
+    assert not view.cancel_calibration_button.instate(["disabled"])
+    pump(root, 0.11)
+    assert "Warming up" in view.calibration_text.get()
+    calibration_clock.now = 1
+    pump(root, 0.11)
+    assert "10 seconds remaining" in view.calibration_text.get()
+    assert "Keep your eyes open and relax." in view.calibration_text.get()
+    for second in range(2, 12):
+        calibration_clock.now = second
+        pump(root, 0.11)
+    assert not vm.calibrating
+    assert vm.calibrated_threshold == 0  # The selected channel contains zeros.
+    assert not view.start_button.instate(["disabled"])
+    assert view.calibrate_button['text'] == "Recalibrate"
+    assert view.source_combo.instate(["readonly", "!disabled"])
+    assert view.channel_combo.instate(["readonly", "!disabled"])
+    assert "Threshold: 0" in view.calibration_text.get()
+    view.channel_combo.current(1)
+    view._change_channel()
+    assert view.start_button.instate(["disabled"])
+    view.calibrate_button.invoke()
+    view.cancel_calibration_button.invoke()
+    assert not vm.calibrating
+    assert view.start_button.instate(["disabled"])
+    assert not view.source_combo.instate(["disabled"])
+
+
+def test_closing_during_calibration_cleans_up(window):
+    root, user, source, control, vm, view = window
+    choose(view, "alpha")
+    view.calibrate_button.invoke()
+    assert vm.calibrating
+    view.on_close()
+    assert not vm.calibrating
+    assert not view._callbacks
+    assert vm not in user.observers
+    assert source.is_alive()

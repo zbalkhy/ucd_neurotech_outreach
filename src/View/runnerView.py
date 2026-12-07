@@ -50,8 +50,8 @@ class RunnerView(EventClass):
     def show_setup(self):
         self._clear_screen()
         self.view_model.stop_run()
-        self.root.geometry("620x470")
-        self.root.minsize(560, 440)
+        self.root.geometry("620x620")
+        self.root.minsize(560, 590)
         self.body = ttk.Frame(self.root, padding=24)
         self.body.pack(fill="both", expand=True)
         ttk.Label(self.body, text="Choose your controller",
@@ -59,12 +59,14 @@ class RunnerView(EventClass):
         self.mode = tk.StringVar(value=self.view_model.mode)
         choices = ttk.Frame(self.body)
         choices.pack(fill="x", pady=(0, 16))
+        self.mode_buttons = []
         for label, value in (("Keyboard", "keyboard"),
                              ("Control stream", "label"),
                              ("Alpha threshold", "alpha")):
-            ttk.Radiobutton(choices, text=label, value=value,
-                            variable=self.mode, command=self._change_mode).pack(
-                                side="left", padx=(0, 16))
+            button = ttk.Radiobutton(choices, text=label, value=value,
+                                     variable=self.mode, command=self._change_mode)
+            button.pack(side="left", padx=(0, 16))
+            self.mode_buttons.append(button)
         self.options = ttk.Frame(self.body)
         self.options.pack(fill="x")
         self.setup_message = tk.StringVar()
@@ -115,9 +117,22 @@ class RunnerView(EventClass):
             ttk.Checkbutton(self.options, text="Invert direction (at or below → upper lane)",
                             variable=self.invert).pack(anchor="w", pady=8)
             ttk.Label(self.options, text="Above threshold → upper lane by default.\n"
-                      "The first alpha reading sets your starting threshold.\n"
+                      "Calibrate for 10 seconds to set your starting threshold.\n"
                       "Adjust it beside the live power readout during play.",
                       wraplength=540).pack(anchor="w")
+            calibration = ttk.LabelFrame(self.options, text="Baseline calibration", padding=10)
+            calibration.pack(fill="x", pady=(12, 0))
+            self.calibration_text = tk.StringVar(value=vm.calibration_message)
+            ttk.Label(calibration, textvariable=self.calibration_text,
+                      wraplength=490).pack(anchor="w", pady=(0, 8))
+            buttons = ttk.Frame(calibration)
+            buttons.pack(fill="x")
+            self.calibrate_button = ttk.Button(
+                buttons, text="Calibrate", command=self.start_calibration)
+            self.calibrate_button.pack(side="left")
+            self.cancel_calibration_button = ttk.Button(
+                buttons, text="Cancel", command=self.cancel_calibration)
+            self.cancel_calibration_button.pack(side="left", padx=8)
 
     def _change_source(self, event=None):
         index = self.source_combo.current()
@@ -126,7 +141,19 @@ class RunnerView(EventClass):
         self._refresh_setup()
 
     def _change_channel(self, event=None):
-        self.view_model.channel_index = self.channel_combo.current()
+        self.view_model.select_channel(self.channel_combo.current())
+        self._refresh_setup()
+
+    def start_calibration(self):
+        try:
+            self.view_model.start_calibration()
+        except ValueError as error:
+            self.setup_message.set(str(error))
+            return
+        self._refresh_setup()
+
+    def cancel_calibration(self):
+        self.view_model.cancel_calibration("Calibration cancelled. Calibrate when ready.")
         self._refresh_setup()
 
     def _refresh_setup(self):
@@ -156,8 +183,21 @@ class RunnerView(EventClass):
         issue = vm.setup_status()
         self.setup_message.set(issue or "Ready to start")
         self.start_button.configure(state="disabled" if issue else "normal")
+        for button in self.mode_buttons:
+            button.configure(state="disabled" if vm.calibrating else "normal")
+        if vm.mode == "alpha":
+            selection_state = "disabled" if vm.calibrating else "readonly"
+            self.source_combo.configure(state=selection_state)
+            self.channel_combo.configure(state=selection_state)
+            self.calibration_text.set(vm.calibration_message)
+            self.calibrate_button.configure(
+                text="Recalibrate" if vm.calibrated_threshold is not None else "Calibrate",
+                state="disabled" if vm.calibrating or vm.input_status() else "normal")
+            self.cancel_calibration_button.configure(
+                state="normal" if vm.calibrating else "disabled")
 
     def _poll_setup(self):
+        self.view_model.advance_calibration()
         self._refresh_setup()
         self._schedule("status", 100, self._poll_setup)
 
@@ -234,6 +274,7 @@ class RunnerView(EventClass):
 
     def _poll_game(self):
         vm = self.view_model
+        vm.check_calibration()
         state = vm.controller.read_state()
         prefix = "" if state.ready else "Paused — "
         message = prefix + state.message

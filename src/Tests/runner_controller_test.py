@@ -11,7 +11,7 @@ from Game.week1_game import InfiniteRunner
 from Models.userModel import UserModel
 from Stream.dataStream import DataStream, StreamType
 from Stream.gameControlStream import (
-    GameControlStream, channel_count, sampling_frequency,
+    ALPHA_WINDOW, GameControlStream, channel_count, sampling_frequency,
 )
 from ViewModel.runnerViewModel import RunnerViewModel
 
@@ -27,7 +27,7 @@ class HoldingStream(DataStream):
 def sources():
     streams = []
 
-    def create(name="source", kind=StreamType.SOFTWARE, capacity=250):
+    def create(name="source", kind=StreamType.SOFTWARE, capacity=ALPHA_WINDOW):
         stream = HoldingStream(name, kind, capacity)
         stream.start()
         streams.append(stream)
@@ -39,11 +39,11 @@ def sources():
 
 
 def fill_signal(source, frequency=10, amplitude=1, channels=False):
-    time = np.arange(100) / 250
+    time = np.arange(ALPHA_WINDOW) / 250
     signal = amplitude * np.sin(2 * np.pi * frequency * time)
     source.data.clear()
     if channels:
-        source.data.extend(np.column_stack([np.zeros(100), signal]))
+        source.data.extend(np.column_stack([np.zeros(ALPHA_WINDOW), signal]))
     else:
         source.data.extend(signal)
     return signal
@@ -91,7 +91,9 @@ def test_empty_label_and_stopped_upstream_recover(sources):
     assert controller.update_once().upper_lane
 
 
-def test_alpha_matches_feature_and_uses_only_selected_channel(sources):
+def test_alpha_matches_feature_and_uses_only_selected_channel(sources, monkeypatch):
+    # Keep both estimates inside the averaging window regardless of test speed.
+    monkeypatch.setattr("Stream.gameControlStream.monotonic", lambda: 0.0)
     source = sources()
     signal = fill_signal(source, channels=True)
     expected = float(FeatureClass(FeatureType.ALPHA).apply(signal, 250))
@@ -106,15 +108,15 @@ def test_alpha_matches_feature_and_uses_only_selected_channel(sources):
     assert controller.read_state().upper_lane
     fill_signal(source, amplitude=2, channels=True)
     state = controller.update_once()
-    assert state.power == pytest.approx(4 * expected)
+    assert state.power == pytest.approx((expected + 4 * expected) / 2)
     assert state.threshold == expected / 2  # No automatic recalibration.
 
 
-def test_alpha_uses_latest_100_samples(sources):
-    source = sources()
+def test_alpha_uses_latest_window_samples(sources):
+    source = sources(capacity=2 * ALPHA_WINDOW)
     signal = fill_signal(source)
     source.data.clear()
-    source.data.extend(np.full(150, 1000000))
+    source.data.extend(np.full(ALPHA_WINDOW, 1000000))
     source.data.extend(signal)
     state = GameControlStream(source, mode="alpha").update_once()
     assert state.power == float(FeatureClass(FeatureType.ALPHA).apply(signal, 250))
@@ -149,18 +151,18 @@ def test_threshold_validation_retains_last_value(sources, bad):
 
 
 def test_alpha_short_buffer_and_channel_shape_errors(sources):
-    small = sources(capacity=99)
+    small = sources(capacity=ALPHA_WINDOW - 1)
     assert GameControlStream(small, mode="alpha").update_once().status == "invalid"
     source = sources()
-    source.data.extend(range(99))
+    source.data.extend(range(ALPHA_WINDOW - 1))
     controller = GameControlStream(source, mode="alpha")
     assert controller.update_once().status == "waiting"
-    source.data.append(99)
+    source.data.append(ALPHA_WINDOW - 1)
     assert controller.update_once().ready
     missing = GameControlStream(source, mode="alpha", channel_index=1)
     assert missing.update_once().status == "invalid"
     source.data.clear()
-    source.data.extend(np.ones((100, 1, 1)))
+    source.data.extend(np.ones((ALPHA_WINDOW, 1, 1)))
     assert controller.update_once().status == "invalid"
 
 
@@ -185,7 +187,7 @@ def test_sampling_frequency_inheritance_and_invalid_bins(sources):
     source.fs = 250
     assert sampling_frequency(source) == 250
     fill_signal(source)
-    source.fs = 10000
+    source.fs = 100 * ALPHA_WINDOW
     assert "no alpha bins" in GameControlStream(source, mode="alpha").update_once().message
     source.fs = -1
     assert GameControlStream(source, mode="alpha").update_once().status == "invalid"
@@ -290,7 +292,7 @@ def test_setup_filters_and_launch_validation(sources):
         vm.dispose()
 
 
-def test_run_restart_removal_and_cleanup(sources):
+def test_run_restart_removal_and_cleanup(sources, calibrate_runner):
     source = sources()
     fill_signal(source)
     user = UserModel()
@@ -299,9 +301,11 @@ def test_run_restart_removal_and_cleanup(sources):
     vm.select_mode("alpha")
     vm.select_source(source)
     try:
+        baseline = calibrate_runner(vm)
         vm.start_run()
         controller = vm.controller
         controller.update_once()
+        assert controller.read_state().threshold == baseline
         controller.set_threshold(123)
         vm.restart()
         assert vm.game.restarts == 1
@@ -320,6 +324,7 @@ def test_run_restart_removal_and_cleanup(sources):
         assert replacement.is_alive()
         vm.select_source(replacement)
         fill_signal(replacement)
+        calibrate_runner(vm)
         vm.start_run()
         assert vm.controller is not controller
         assert vm.controller.update_once().threshold != 123
@@ -329,7 +334,7 @@ def test_run_restart_removal_and_cleanup(sources):
     assert vm not in user.observers
 
 
-def test_upstream_removal_invalidates_run(sources):
+def test_upstream_removal_invalidates_run(sources, calibrate_runner):
     source = sources(name="filtered", kind=StreamType.FILTER)
     upstream = sources(name="device", kind=StreamType.DEVICE)
     source.reference_stream = upstream
@@ -341,6 +346,7 @@ def test_upstream_removal_invalidates_run(sources):
     vm.select_mode("alpha")
     vm.select_source(source)
     try:
+        calibrate_runner(vm)
         vm.start_run()
         user.remove_stream_by_name("device")
         upstream.start()
@@ -410,3 +416,179 @@ def test_game_loop_produces_frame_and_joins():
         game.stop()
     game.stop()
     assert not game.thread.is_alive()
+
+
+@pytest.fixture
+def alpha_setup(sources):
+    source = sources()
+    fill_signal(source, channels=True)
+    user = UserModel()
+    user.add_stream(source)
+    vm = RunnerViewModel(user, game_factory=FakeGame)
+    vm.select_mode("alpha")
+    vm.select_source(source)
+    vm.select_channel(1)
+    yield vm, source, user
+    vm.dispose()
+
+
+def test_alpha_requires_calibration_and_locks_selection(alpha_setup):
+    vm, source, user = alpha_setup
+    assert "Calibrate" in vm.setup_status()
+    with pytest.raises(ValueError, match="Calibrate"):
+        vm.start_run()
+    vm.start_calibration()
+    assert vm.calibrating
+    assert "progress" in vm.setup_status()
+    for change in (lambda: vm.select_mode("keyboard"),
+                   lambda: vm.select_source(source),
+                   lambda: vm.select_channel(0)):
+        with pytest.raises(ValueError, match="Finish or cancel"):
+            change()
+    assert vm.source is source and vm.channel_index == 1
+    vm.cancel_calibration()
+    assert not vm.calibrating
+    assert vm.calibrated_threshold is None
+    vm.select_channel(0)
+
+
+def test_calibration_warms_up_then_averages_ten_seconds(
+        alpha_setup, calibration_clock, monkeypatch):
+    vm, source, user = alpha_setup
+    vm.start_calibration()
+    monkeypatch.setattr(vm._calibration_controller._alpha_feature, "apply",
+                        lambda data, fs: 10 + 20 * calibration_clock.now)
+    vm.advance_calibration()
+    assert vm.calibration_remaining is None
+    assert "Warming up" in vm.calibration_message
+    for second in range(1, 11):
+        calibration_clock.now = second
+        vm.advance_calibration()
+        assert vm.calibration_remaining == 11 - second
+        assert vm.calibrated_threshold is None
+        assert "Keep your eyes open and relax." in vm.calibration_message
+    calibration_clock.now = 11
+    vm.advance_calibration()
+    assert not vm.calibrating
+    # Smoothed readings are 20, 40, ..., 220 over the collection period.
+    assert vm.calibrated_threshold == pytest.approx(120)
+    assert vm.setup_status() == ""
+    vm.start_run()
+    assert vm.controller.update_once().threshold == pytest.approx(120)
+    vm.controller.set_threshold(123)
+    vm.restart()
+    assert vm.controller.read_state().threshold == 123
+
+
+def test_calibration_waits_for_samples_before_warmup(alpha_setup, calibration_clock):
+    vm, source, user = alpha_setup
+    source.data.clear()
+    vm.select_channel(0)
+    vm.start_calibration()
+    for second in (0, 20):
+        calibration_clock.now = second
+        vm.advance_calibration()
+        assert vm.calibration_remaining is None
+        assert "Waiting for signal" in vm.calibration_message
+    fill_signal(source)
+    vm.advance_calibration()
+    assert "Warming up" in vm.calibration_message
+    calibration_clock.now = 20.9
+    vm.advance_calibration()
+    assert vm.calibration_remaining is None
+    calibration_clock.now = 21
+    vm.advance_calibration()
+    assert vm.calibration_remaining == 10
+
+
+@pytest.mark.parametrize("failure", ["stopped", "invalid", "missing", "removed"])
+def test_calibration_cancels_on_input_loss(alpha_setup, calibration_clock, failure):
+    vm, source, user = alpha_setup
+    vm.start_calibration()
+    vm.advance_calibration()
+    calibration_clock.now = 1
+    vm.advance_calibration()
+    if failure == "stopped":
+        source.stop()
+    elif failure == "invalid":
+        source.data.append([0, np.nan])
+    elif failure == "missing":
+        source.data.clear()
+    else:
+        user.remove_stream_by_name(source.stream_name)
+    vm.advance_calibration()
+    assert not vm.calibrating
+    assert vm.calibrated_threshold is None
+    assert vm.setup_status()
+
+
+@pytest.mark.parametrize("change", ["channel", "source", "mode", "stopped", "restarted"])
+def test_completed_calibration_invalidates_on_input_change(
+        alpha_setup, sources, calibrate_runner, change):
+    vm, source, user = alpha_setup
+    calibrate_runner(vm)
+    if change == "channel":
+        vm.select_channel(0)
+    elif change == "source":
+        replacement = sources(name="replacement")
+        user.add_stream(replacement)
+        vm.select_source(replacement)
+    elif change == "mode":
+        vm.select_mode("keyboard")
+    else:
+        source.stop()
+        if change == "restarted":
+            source.start()  # The stop itself was not observed by a UI poll.
+    vm.check_calibration()
+    assert vm.calibrated_threshold is None
+    if vm.mode == "alpha":
+        with pytest.raises(ValueError):
+            vm.start_run()
+
+
+def test_upstream_restart_invalidates_but_rename_preserves_calibration(
+        alpha_setup, sources, calibrate_runner):
+    vm, source, user = alpha_setup
+    upstream = sources(name="upstream")
+    user.add_stream(upstream)
+    source.reference_stream = upstream
+    baseline = calibrate_runner(vm)
+    user.rename_stream(source.stream_name, "renamed")
+    assert vm.calibrated_threshold == baseline
+    upstream.stop()
+    upstream.start()
+    assert vm.setup_status()
+    assert vm.calibrated_threshold is None
+
+
+def test_recalibration_replaces_baseline_and_cancel_discards_it(
+        alpha_setup, calibrate_runner):
+    vm, source, user = alpha_setup
+    baseline = calibrate_runner(vm)
+    fill_signal(source, amplitude=2, channels=True)
+    assert calibrate_runner(vm) == pytest.approx(4 * baseline)
+    vm.start_calibration()
+    assert vm.calibrated_threshold is None
+    vm.cancel_calibration()
+    assert "Calibrate" in vm.setup_status()
+
+
+def test_input_recovery_resumes_run_but_requires_new_calibration(
+        alpha_setup, calibrate_runner):
+    vm, source, user = alpha_setup
+    baseline = calibrate_runner(vm)
+    vm.start_run()
+    vm.controller.set_threshold(baseline / 2)
+    source.stop()
+    vm.check_calibration()
+    assert vm.calibrated_threshold is None
+    assert not vm.controller.update_once().ready
+    source.start()
+    state = vm.controller.update_once()
+    assert state.ready and state.threshold == baseline / 2
+    vm.stop_run()
+    with pytest.raises(ValueError, match="Calibrate"):
+        vm.start_run()
+    calibrate_runner(vm)
+    vm.start_run()
+    assert vm.controller.update_once().ready

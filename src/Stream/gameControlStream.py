@@ -1,6 +1,8 @@
 """Temporary input adapters. No controller owns a game or UI reference."""
 
+from collections import deque
 from threading import Lock
+from time import monotonic
 
 import numpy as np
 import scipy.io as sio
@@ -11,7 +13,7 @@ from Stream.dataStream import DataStream, StreamType
 from common import ALPHA, QUEUE_LENGTH, SAMPLING_FREQ
 
 
-ALPHA_WINDOW = 100
+ALPHA_WINDOW = 250
 
 
 def source_chain(source):
@@ -71,6 +73,8 @@ def channel_count(source):
 
 
 class GameControlStream(DataStream):
+    POWER_AVERAGE_SECONDS = 1.0
+
     def __init__(self, reference_stream: DataStream, *, mode="label",
                  active_label="eyesOpen", channel_index=0, threshold=None,
                  invert=False, stream_name="GameControl"):
@@ -89,6 +93,7 @@ class GameControlStream(DataStream):
         self._invalid_reason = None
         self._state = ControllerState()
         self._alpha_feature = FeatureClass(FeatureType.ALPHA)
+        self._power_history = deque()
         if threshold is not None:
             self.set_threshold(threshold)
 
@@ -112,6 +117,7 @@ class GameControlStream(DataStream):
         """Permanently detach a removed/replaced inventory source."""
         with self._lock:
             self._invalid_reason = reason
+            self._power_history.clear()
             self._state = ControllerState(
                 status="unavailable", message=reason,
                 threshold=self._threshold)
@@ -165,6 +171,13 @@ class GameControlStream(DataStream):
         if not np.isfinite(power):
             raise ValueError("Alpha power is not finite")
         with self._lock:
+            now = monotonic()
+            self._power_history.append((now, power))
+            cutoff = now - self.POWER_AVERAGE_SECONDS
+            while self._power_history[0][0] < cutoff:
+                self._power_history.popleft()
+            # Average available estimates during startup as well as steady use.
+            power = sum(value for _, value in self._power_history) / len(self._power_history)
             return self._alpha_state(power)
 
     def update_once(self) -> ControllerState:
@@ -186,6 +199,8 @@ class GameControlStream(DataStream):
                     state = ControllerState(
                         status=state.status, message=state.message,
                         threshold=self._threshold)
+            if not state.ready:
+                self._power_history.clear()
             self._state = state
             self.data.append(state.upper_lane if state.ready else False)
             return state
@@ -199,6 +214,7 @@ class GameControlStream(DataStream):
     def stop(self):
         super().stop()
         with self._lock:
+            self._power_history.clear()
             self._state = ControllerState(
                 status="unavailable", message="Controller stopped",
                 threshold=self._threshold)
